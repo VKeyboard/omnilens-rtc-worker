@@ -35,6 +35,7 @@ class Session:
         self.tasks = []
         self.t_first_audio_in = None
         self.model_speaking = False
+        self.tool_names = {}
 
     async def start(self):
         tok = (api.AccessToken(LK_KEY, LK_SECRET).with_identity("omni-agent").with_name("OmniLens")
@@ -85,6 +86,12 @@ class Session:
         except Exception: return
         if d.get("type") == "text":
             asyncio.create_task(self._gsend({"realtimeInput": {"text": d.get("text", "")}}))
+        elif d.get("type") == "tool_result":
+            cid = d.get("id", "")
+            resp = d.get("result", {})
+            if not isinstance(resp, dict): resp = {"output": resp}
+            fr = {"id": cid, "name": self.tool_names.pop(cid, d.get("name", "")), "response": resp}
+            asyncio.create_task(self._gsend({"toolResponse": {"functionResponses": [fr]}}))
         elif d.get("type") == "interrupt":
             self.src.clear_queue(); self.model_speaking = False
         elif d.get("type") == "end": self.done.set()
@@ -115,6 +122,15 @@ class Session:
         async for m in self.ws:
             if m.type != aiohttp.WSMsgType.TEXT and m.type != aiohttp.WSMsgType.BINARY: break
             d = json.loads(m.data)
+            tc = d.get("toolCall")
+            if tc:
+                for c in tc.get("functionCalls", []):
+                    self.tool_names[c.get("id", "")] = c.get("name", "")
+                    await self._emit({"type": "tool_call", "id": c.get("id", ""), "name": c.get("name", ""), "args": c.get("args", {})})
+                continue
+            tcc = d.get("toolCallCancellation")
+            if tcc:
+                await self._emit({"type": "tool_cancel", "ids": tcc.get("ids", [])}); continue
             sc = d.get("serverContent")
             if not sc: continue
             if sc.get("interrupted"):
@@ -164,6 +180,11 @@ def build_setup(body, model):
         "systemInstruction": {"parts": [{"text": body.get("system_instruction", "You are a helpful vision assistant.")}]},
         "realtimeInputConfig": {"automaticActivityDetection": {"disabled": False}},
         **({"outputAudioTranscription": {}, "inputAudioTranscription": {}} if os.environ.get("TRANSCRIBE", "1") == "1" else {})}}
+    tools = body.get("tools")
+    if tools:
+        if isinstance(tools, dict): tools = [tools]
+        if tools and "name" in tools[0]: tools = [{"functionDeclarations": tools}]  # bare declarations
+        cfg["setup"]["tools"] = tools
     return cfg
 
 async def resolve_ws(req, body):
