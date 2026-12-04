@@ -22,6 +22,16 @@ FPS = float(os.environ.get("VIDEO_FPS", "1"))
 JPEG_W = int(os.environ.get("JPEG_WIDTH", "640"))
 STATS = {"sessions": 0, "agent_seconds": 0.0, "active": 0}
 ACTIVE = {}
+BY_USER = {}
+
+def caller_uid(req):
+    """Firebase uid from the Bearer token. The gateway already validated it (we only get a ws url if it did), so we just read the claim."""
+    try:
+        t = req.headers.get("Authorization", "").split(" ", 1)[1]
+        p = t.split(".")[1]; p += "=" * (-len(p) % 4)
+        return json.loads(base64.urlsafe_b64decode(p)).get("user_id") or json.loads(base64.urlsafe_b64decode(p)).get("sub")
+    except Exception:
+        return None
 
 class Session:
     def __init__(self, room_name, ws_url, setup, user_identity):
@@ -171,6 +181,8 @@ class Session:
         STATS["agent_seconds"] += time.time() - self.t0
         STATS["active"] = max(0, STATS["active"] - 1)
         ACTIVE.pop(self.room_name, None)
+        cu = getattr(self, "cu", None)
+        if cu and BY_USER.get(cu) is self: BY_USER.pop(cu, None)
 
 def build_setup(body, model):
     voice = body.get("voice", "Aoede")
@@ -207,6 +219,13 @@ async def session_handler(req):
     room = "omni-" + uuid.uuid4().hex[:12]
     uid = "user-" + uuid.uuid4().hex[:8]
     s = Session(room, ws_url, build_setup(body, model), uid)
+    cu = caller_uid(req)
+    if cu:
+        old = BY_USER.get(cu)
+        if old and not old.done.is_set():
+            old.done.set()  # one live session per user: a new one closes the old
+        BY_USER[cu] = s
+        s.cu = cu
     STATS["active"] += 1; STATS["sessions"] += 1; ACTIVE[room] = s
     async def runner():
         try: await s.run()
